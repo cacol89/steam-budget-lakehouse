@@ -1,0 +1,310 @@
+import altair as alt
+import streamlit as st
+import streamlit.components.v1 as components
+import pandas as pd
+from db_manager import (
+    search_steam_games,
+    ingest_game_to_lakehouse,
+    get_game_price_history,
+    add_to_watchlist,
+    update_last_seen_price,
+    remove_from_watchlist,
+    get_watched_games_with_alerts,
+)
+
+st.set_page_config(page_title="Steam Budget Planner (Lakehouse)", page_icon="🎮", layout="wide")
+
+components.html(
+    """
+    <script>
+    const doc = window.parent.document;
+
+    // 1. Subtelny styl dla przycisku 'Wyczyść'
+    if (!doc.getElementById('steam-custom-style')) {
+        const style = doc.createElement('style');
+        style.id = 'steam-custom-style';
+        style.textContent = `
+            .steam-clear-btn {
+                background-color: transparent !important;
+                border: 1px solid rgba(255, 255, 255, 0.15) !important;
+                color: rgba(250, 250, 250, 0.65) !important;
+                font-size: 13px !important;
+                min-height: 32px !important;
+                transition: all 0.15s ease !important;
+            }
+            .steam-clear-btn:hover {
+                border-color: rgba(255, 255, 255, 0.35) !important;
+                color: #fafafa !important;
+                background-color: rgba(255, 255, 255, 0.05) !important;
+            }
+        `;
+        doc.head.appendChild(style);
+    }
+
+    function tagClearButton() {
+        doc.querySelectorAll('button').forEach((btn) => {
+            if (btn.innerText && btn.innerText.trim() === 'Wyczyść') {
+                btn.classList.add('steam-clear-btn');
+            }
+        });
+    }
+
+    tagClearButton();
+
+    if (!window.parent._steamBtnObserver) {
+        window.parent._steamBtnObserver = new MutationObserver(tagClearButton);
+        window.parent._steamBtnObserver.observe(doc.body, { childList: true, subtree: true });
+    }
+
+    // 2. Tooltip po prawej stronie kursora dla listy wyników wyszukiwania
+    if (!window.parent._steamTooltipInit) {
+        window.parent._steamTooltipInit = true;
+
+        const tooltip = doc.createElement('div');
+        tooltip.id = 'custom-steam-tooltip';
+        Object.assign(tooltip.style, {
+            position: 'fixed',
+            display: 'none',
+            pointerEvents: 'none',
+            zIndex: '2147483647',
+            backgroundColor: '#262730',
+            color: '#fafafa',
+            border: '1px solid #4e505c',
+            borderRadius: '6px',
+            padding: '6px 10px',
+            fontSize: '13px',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+            whiteSpace: 'nowrap'
+        });
+        doc.body.appendChild(tooltip);
+
+        doc.addEventListener('mousemove', (e) => {
+            const option = e.target.closest('li[role="option"]');
+            if (option) {
+                option.querySelectorAll('[title]').forEach(el => el.removeAttribute('title'));
+                tooltip.textContent = option.innerText.trim();
+                tooltip.style.display = 'block';
+                tooltip.style.left = (e.clientX + 16) + 'px';
+                tooltip.style.top = (e.clientY - 12) + 'px';
+            } else {
+                tooltip.style.display = 'none';
+            }
+        });
+    }
+    </script>
+    """,
+    height=0,
+)
+
+# Inicjalizacja stanu sesji
+if "chart_game" not in st.session_state:
+    st.session_state.chart_game = None
+if "clear_search_flag" not in st.session_state:
+    st.session_state.clear_search_flag = False
+
+if st.session_state.clear_search_flag:
+    st.session_state.search_query_input = ""
+    st.session_state.search_results = []
+    st.session_state.clear_search_flag = False
+
+# --- PANEL BOCZNY: Budżet i wyszukiwarka ---
+with st.sidebar:
+    st.header("1. Twój Budżet")
+    budget = st.number_input("Podaj swój budżet (PLN):", min_value=0.0, value=200.0, step=10.0)
+
+    st.divider()
+    def clear_search():
+        st.session_state.search_query_input = ""
+        st.session_state.search_results = []
+
+    st.header("2. Dodaj gry ze Steama")
+    col_input, col_search = st.columns([4, 1], vertical_alignment="bottom")
+
+    with col_input:
+        search_query = st.text_input(
+            "Wpisz nazwę gry:",
+            placeholder="np. Witcher 3, Cyberpunk...",
+            key="search_query_input"
+        )
+
+    with col_search:
+        search_clicked = st.button(
+            "🔍",
+            help="Szukaj w Steam API",
+            use_container_width=True
+        )
+
+    if not search_query.strip():
+        st.session_state.search_results = []
+
+    if search_clicked and search_query.strip():
+        with st.spinner("Przeszukiwanie sklepu Steam..."):
+            st.session_state.search_results = search_steam_games(search_query.strip())
+
+    st.button("Wyczyść", on_click=clear_search, use_container_width=True)
+
+    if st.session_state.get("search_results"):
+        options = {
+            f"{item['name']} (ID: {item['id']})": item["id"]
+            for item in st.session_state.search_results
+        }
+        selected_label = st.selectbox("Wybierz grę z wyników:", list(options.keys()))
+
+        if st.button("⭐ Dodaj do obserwowanych", type="primary", use_container_width=True):
+            app_id = options[selected_label]
+            with st.spinner("Pobieranie do Lakehouse i zapisywanie do obserwowanych..."):
+                result = ingest_game_to_lakehouse(app_id)
+                if result["status"] in ("ingested", "cached"):
+                    add_to_watchlist(app_id)
+                    st.session_state.clear_search_flag = True
+                    st.rerun()
+                else:
+                    st.error(result["message"])
+
+
+# --- WIDOK WYKRESU CEN (ostatnie 30 dni z warstwy BRONZE) ---
+if st.session_state.chart_game is not None:
+    if st.button("← Back"):
+        st.session_state.chart_game = None
+        st.rerun()
+
+    game_info = st.session_state.chart_game
+    st.title(f"📈 Historia cen (30 dni): {game_info['name']}")
+
+    try:
+        with st.spinner("Pobieranie historii cen z warstwy Bronze..."):
+            history_df = get_game_price_history(game_info["app_id"], days=30)
+
+        if not history_df.empty:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Najniższa cena (30 dni)", f"{history_df['price_pln'].min():.2f} PLN")
+            c2.metric("Najwyższa cena (30 dni)", f"{history_df['price_pln'].max():.2f} PLN")
+            c3.metric("Aktualna cena", f"{history_df['price_pln'].iloc[-1]:.2f} PLN")
+
+            chart = (
+                alt.Chart(history_df)
+                .mark_line(interpolate="step-after", point=True)
+                .encode(
+                    x=alt.X("timestamp:T", title="Data"),
+                    y=alt.Y("price_pln:Q", title="Cena (PLN)", scale=alt.Scale(zero=False)),
+                    tooltip=[
+                        alt.Tooltip("timestamp:T", title="Data", format="%Y-%m-%d %H:%M"),
+                        alt.Tooltip("price_pln:Q", title="Cena (PLN)", format=".2f"),
+                        alt.Tooltip("discount_percent:Q", title="Rabat (%)"),
+                    ],
+                )
+                .interactive()
+            )
+            st.altair_chart(chart, use_container_width=True)
+
+
+            with st.expander("Pokaż punkty zmian cen"):
+                display_df = history_df.copy()
+                display_df["timestamp"] = display_df["timestamp"].dt.strftime("%Y-%m-%d %H:%M")
+                st.dataframe(display_df, use_container_width=True, hide_index=True)
+        else:
+            st.warning("Brak danych historycznych dla tej gry w warstwie Bronze.")
+    except Exception as e:
+        st.error(f"Nie udało się pobrać historii cen: {e}")
+
+
+# --- GŁÓWNY EKRAN: Analiza budżetu + Kafelki obserwowanych gier ---
+else:
+    st.title("🎮 Steam Budget Planner – Databricks Lakehouse")
+
+    watched_df = get_watched_games_with_alerts()
+
+    if watched_df is not None and not watched_df.empty:
+        # Automatyczna aktualizacja last_seen_price, jeśli cena wzrosła (koniec promocji)
+        for _, row in watched_df.iterrows():
+            curr_p = float(row["current_price"])
+            seen_p = float(row["last_seen_price"]) if pd.notna(row["last_seen_price"]) else curr_p
+            if curr_p > seen_p:
+                update_last_seen_price(int(row["app_id"]), curr_p)
+
+        # 1. METRYKI KPI I WERDYKT BUDŻETOWY (liczone dla obserwowanych gier)
+        total_cost = float(watched_df["current_price"].sum())
+        total_savings = float(watched_df["savings_pln"].sum())
+        remaining_budget = budget - total_cost
+
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Twój budżet", f"{budget:.2f} PLN")
+        col2.metric("Koszt obserwowanych gier", f"{total_cost:.2f} PLN")
+        col3.metric("Bilans (Pozostało)", f"{remaining_budget:.2f} PLN", delta=f"{remaining_budget:.2f} PLN")
+        col4.metric("Oszczędzasz na promocjach", f"{total_savings:.2f} PLN")
+
+        if remaining_budget >= 0:
+            st.success(f"✅ **Stać Cię na wszystkie obserwowane gry!** Zostanie Ci jeszcze **{remaining_budget:.2f} PLN**.")
+        else:
+            st.error(f"❌ **Przekroczono budżet o {abs(remaining_budget):.2f} PLN!**")
+
+            affordable = []
+            running_sum = 0.0
+            for _, row in watched_df.sort_values("current_price").iterrows():
+                if running_sum + row["current_price"] <= budget:
+                    affordable.append(f"{row['name']} ({row['current_price']:.2f} PLN)")
+                    running_sum += row["current_price"]
+
+            if affordable:
+                st.info(
+                    f"💡 **W ramach budżetu ({budget:.2f} PLN) możesz kupić teraz:** "
+                    + ", ".join(affordable)
+                    + f" *(łącznie {running_sum:.2f} PLN)*."
+                )
+
+        # Baner zbiorczy, jeśli wykryto nową przecenę
+        drops = watched_df[
+            watched_df["last_seen_price"].notna() & (watched_df["current_price"] < watched_df["last_seen_price"])
+        ]
+        if not drops.empty:
+            names = ", ".join(drops["name"].tolist())
+            st.success(f"🔥 **Wykryto przecenę!** Niższa cena dla: **{names}**")
+
+        st.divider()
+
+        # 2. SIATKA KAFELKÓW (3 kafelki w wierszu)
+        st.subheader("⭐ Obserwowane gry")
+
+        cols_per_row = 3
+        for i in range(0, len(watched_df), cols_per_row):
+            cols = st.columns(cols_per_row)
+            batch = watched_df.iloc[i : i + cols_per_row]
+
+            for col, (_, row) in zip(cols, batch.iterrows()):
+                app_id = int(row["app_id"])
+                curr_p = float(row["current_price"])
+                reg_p = float(row["regular_price"])
+                disc = int(row["discount_percent"])
+                seen_p = float(row["last_seen_price"]) if pd.notna(row["last_seen_price"]) else None
+                is_price_drop = seen_p is not None and curr_p < seen_p
+
+                with col:
+                    with st.container(border=True):
+                        if row["header_image"]:
+                            st.image(row["header_image"], use_column_width=True)
+
+                        st.markdown(f"**{row['name']}**")
+
+                        if is_price_drop:
+                            diff = seen_p - curr_p
+                            st.success(f"🔥 PRZECENA! **{curr_p:.2f} PLN** (było {seen_p:.2f} PLN, -{diff:.2f} PLN)")
+                            if st.button("✓ OK, widziałem", key=f"ack_{app_id}", use_container_width=True):
+                                update_last_seen_price(app_id, curr_p)
+                                st.rerun()
+
+                        if disc > 0:
+                            st.markdown(f"Cena: **{curr_p:.2f} PLN** ~~{reg_p:.2f} PLN~~ **(-{disc}%)**")
+                        else:
+                            st.markdown(f"Cena: **{curr_p:.2f} PLN**")
+
+                        st.caption(f"Status: {row['deal_status']}  \nOstatni odczyt: {str(row['updated_at'])[:16]}")
+
+                        b1, b2 = st.columns(2)
+                        if b1.button("📈 Wykres", key=f"w_chart_{app_id}", use_container_width=True):
+                            st.session_state.chart_game = {"app_id": app_id, "name": row["name"]}
+                            st.rerun()
+                        if b2.button("🗑️ Usuń", key=f"w_del_{app_id}", use_container_width=True):
+                            remove_from_watchlist(app_id)
+                            st.rerun()
+    else:
+        st.info("Wyszukaj i dodaj gry do obserwowanych w panelu bocznym, aby zasilić Lakehouse, monitorować ceny i sprawdzić swój budżet.")

@@ -1,0 +1,10 @@
+command:
+  - "streamlit"
+  - "run"
+  - "app.py"
+
+env:
+  - name: "DATABRICKS_WAREHOUSE_ID"
+    valueFrom: "sql-warehouse"
+  - name: ITAD_API_KEY
+    value: "972628b8e8c07b5e6590ebc3f5db13a29b086d55"
