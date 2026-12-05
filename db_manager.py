@@ -2,22 +2,28 @@ import os
 import json
 import requests
 import pandas as pd
+import streamlit as st
 from databricks import sql
 from databricks.sdk.core import Config
 
 CATALOG_SCHEMA = "workspace.steam_lakehouse"
-cfg = Config()
-
 
 def get_connection():
-    """Tworzy połączenie z Databricks SQL Warehouse z automatyczną autoryzacją App."""
+    """Tworzy połączenie z Databricks SQL Warehouse (Streamlit Cloud lub Databricks Apps)."""
+    if "DATABRICKS_TOKEN" in st.secrets:
+        return sql.connect(
+            server_hostname=st.secrets["DATABRICKS_HOST"],
+            http_path=st.secrets["DATABRICKS_HTTP_PATH"],
+            access_token=st.secrets["DATABRICKS_TOKEN"],
+        )
+
+    cfg = Config()
     warehouse_id = os.getenv("DATABRICKS_WAREHOUSE_ID")
     return sql.connect(
         server_hostname=cfg.host,
         http_path=f"/sql/1.0/warehouses/{warehouse_id}",
-        credentials_provider=lambda: cfg.authenticate
+        credentials_provider=lambda: cfg.authenticate,
     )
-
 
 def search_steam_games(query: str) -> list:
     """Wyszukuje gry po nazwie używając publicznego endpointu storesearch."""
