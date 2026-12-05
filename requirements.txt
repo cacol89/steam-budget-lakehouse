@@ -1,5 +1,6 @@
 streamlit
-requests
 pandas
+requests
+altair
 databricks-sql-connector
 databricks-sdk
