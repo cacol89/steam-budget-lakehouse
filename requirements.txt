@@ -1,0 +1,5 @@
+streamlit
+requests
+pandas
+databricks-sql-connector
+databricks-sdk
