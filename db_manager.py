@@ -119,7 +119,7 @@ def get_game_price_history(app_id: int, days: int = 30) -> pd.DataFrame:
     """Pobiera historię cen gry z ostatnich N dni bezpośrednio z warstwy BRONZE."""
     query = f"""
         SELECT 
-            ingested_at AS timestamp,
+            from_utc_timestamp(ingested_at, 'Europe/Warsaw') AS timestamp,
             CASE 
                 WHEN get_json_object(raw_json, '$.is_free') = 'true' THEN 0.0
                 ELSE COALESCE(CAST(get_json_object(raw_json, '$.price_overview.final') AS DOUBLE) / 100.0, 0.0)
@@ -142,7 +142,7 @@ def get_game_price_history(app_id: int, days: int = 30) -> pd.DataFrame:
             df = pd.DataFrame(rows, columns=columns)
 
     if not df.empty:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
         df["price_pln"] = df["price_pln"].astype(float)
         df["regular_pln"] = df["regular_pln"].astype(float)
         df["discount_percent"] = df["discount_percent"].astype(int)
@@ -232,7 +232,7 @@ def get_watched_games_with_alerts() -> pd.DataFrame:
                 ELSE 'Cena regularna'
             END AS deal_status,
             w.last_seen_price,
-            b.ingested_at AS updated_at
+            from_utc_timestamp(b.ingested_at, 'Europe/Warsaw') AS updated_at
         FROM {CATALOG_SCHEMA}.watched_games w
         JOIN latest_bronze b ON w.app_id = b.app_id AND b.rn = 1
         ORDER BY w.added_at DESC
