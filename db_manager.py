@@ -2,16 +2,17 @@ import os
 import json
 import requests
 import pandas as pd
-import streamlit as st
 from databricks import sql
+from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 
 CATALOG_SCHEMA = "workspace.steam_lakehouse"
 
 
 def get_connection():
-    """Tworzy połączenie z Databricks SQL Warehouse (Streamlit Cloud lub Databricks Apps)."""
+    """Tworzy połączenie z Databricks SQL Warehouse (Streamlit Cloud, Databricks Apps lub Serverless)."""
     try:
+        import streamlit as st
         if "DATABRICKS_TOKEN" in st.secrets:
             return sql.connect(
                 server_hostname=st.secrets["DATABRICKS_HOST"],
@@ -23,12 +24,17 @@ def get_connection():
 
     cfg = Config()
     warehouse_id = os.getenv("DATABRICKS_WAREHOUSE_ID")
+    if not warehouse_id:
+        warehouses = list(WorkspaceClient().warehouses.list())
+        if not warehouses:
+            raise RuntimeError("Nie znaleziono żadnego SQL Warehouse w workspace.")
+        warehouse_id = warehouses[0].id
+
     return sql.connect(
         server_hostname=cfg.host,
         http_path=f"/sql/1.0/warehouses/{warehouse_id}",
         credentials_provider=lambda: cfg.authenticate,
     )
-
 
 def search_steam_games(query: str) -> list:
     """Wyszukuje gry po nazwie używając publicznego endpointu storesearch."""
@@ -203,12 +209,21 @@ def add_to_watchlist(app_id: int) -> None:
             cursor.execute(query, (int(app_id),))
 
 
-def update_last_seen_price(app_id: int, new_price: float) -> None:
-    """Aktualizuje ostatnio widzianą cenę gry (np. po kliknięciu 'OK' na alercie)."""
-    query = f"UPDATE {CATALOG_SCHEMA}.watched_games SET last_seen_price = ? WHERE app_id = ?"
+def sync_all_last_seen_prices() -> None:
+    """Zbiorczo wyrównuje last_seen_price do aktualnych cen z warstwy GOLD w jednej transakcji Delta."""
+    query = f"""
+        MERGE INTO {CATALOG_SCHEMA}.watched_games AS target
+        USING {CATALOG_SCHEMA}.gold_games_budget_view AS source
+        ON target.app_id = source.app_id
+        WHEN MATCHED AND (
+            target.last_seen_price IS NULL
+            OR ABS(target.last_seen_price - source.current_price) > 0.001
+        ) THEN
+            UPDATE SET target.last_seen_price = source.current_price
+    """
     with get_connection() as conn:
         with conn.cursor() as cursor:
-            cursor.execute(query, (float(new_price), int(app_id)))
+            cursor.execute(query)
 
 
 def remove_from_watchlist(app_id: int) -> None:

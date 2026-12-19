@@ -7,7 +7,7 @@ from db_manager import (
     ingest_game_to_lakehouse,
     get_game_price_history,
     add_to_watchlist,
-    update_last_seen_price,
+    sync_all_last_seen_prices,
     remove_from_watchlist,
     get_watched_games_with_alerts,
 )
@@ -214,15 +214,26 @@ else:
 
     watched_df = get_watched_games_with_alerts()
 
-    if watched_df is not None and not watched_df.empty:
-        # Automatyczna aktualizacja last_seen_price, jeśli cena wzrosła (koniec promocji)
-        for _, row in watched_df.iterrows():
-            curr_p = float(row["current_price"])
-            seen_p = float(row["last_seen_price"]) if pd.notna(row["last_seen_price"]) else curr_p
-            if curr_p > seen_p:
-                update_last_seen_price(int(row["app_id"]), curr_p)
+        if watched_df is not None and not watched_df.empty:
+        # Jednorazowe wykrycie NOWYCH spadków cen na start sesji + zbiorczy zapis do Delta Lake
+        if "price_drops_snapshot" not in st.session_state:
+            drops_snapshot = {}
+            needs_sync = False
 
-        # 1. METRYKI KPI I WERDYKT BUDŻETOWY (liczone dla obserwowanych gier)
+            for _, row in watched_df.iterrows():
+                curr_p = round(float(row["current_price"]), 2)
+                seen_p = round(float(row["last_seen_price"]), 2) if pd.notna(row["last_seen_price"]) else None
+
+                if seen_p is None or curr_p != seen_p:
+                    needs_sync = True
+                if seen_p is not None and curr_p < seen_p:
+                    drops_snapshot[int(row["app_id"])] = seen_p
+
+            st.session_state.price_drops_snapshot = drops_snapshot
+            if needs_sync:
+                sync_all_last_seen_prices()
+
+        # 1. METRYKI KPI I WERDYKT BUDŻETOWY (bez zmian)
         total_cost = float(watched_df["current_price"].sum())
         total_savings = float(watched_df["savings_pln"].sum())
         remaining_budget = budget - total_cost
@@ -252,13 +263,18 @@ else:
                     + f" *(łącznie {running_sum:.2f} PLN)*."
                 )
 
-        # Baner zbiorczy, jeśli wykryto nową przecenę
-        drops = watched_df[
-            watched_df["last_seen_price"].notna() & (watched_df["current_price"] < watched_df["last_seen_price"])
-        ]
-        if not drops.empty:
-            names = ", ".join(drops["name"].tolist())
-            st.success(f"🔥 **Wykryto przecenę!** Niższa cena dla: **{names}**")
+        # Baner 1 (trwały – nie znika po F5): wszystkie gry aktualnie w promocji
+        on_sale = watched_df[watched_df["current_price"].round(2) < watched_df["regular_price"].round(2)]
+        if not on_sale.empty:
+            sale_names = ", ".join(on_sale["name"].tolist())
+            st.success(f"🏷️ **Aktywne promocje na liście obserwowanych:** **{sale_names}**")
+
+        # Baner 2 (sesyjny – automatycznie zsynchronizowany przez last_seen_price): NOWE spadki od ostatniej wizyty
+        drops_snapshot = st.session_state.price_drops_snapshot
+        active_drops = watched_df[watched_df["app_id"].isin(drops_snapshot.keys())]
+        if not active_drops.empty:
+            drop_names = ", ".join(active_drops["name"].tolist())
+            st.warning(f"🔥 **Nowa obniżka od ostatniej wizyty!** Staniały: **{drop_names}**")
 
         st.divider()
 
@@ -275,8 +291,10 @@ else:
                 curr_p = float(row["current_price"])
                 reg_p = float(row["regular_price"])
                 disc = int(row["discount_percent"])
-                seen_p = float(row["last_seen_price"]) if pd.notna(row["last_seen_price"]) else None
-                is_price_drop = seen_p is not None and curr_p < seen_p
+                is_on_sale = round(curr_p, 2) < round(reg_p, 2)
+
+                seen_p = drops_snapshot.get(app_id)
+                is_new_drop = seen_p is not None and round(curr_p, 2) < seen_p
 
                 with col:
                     with st.container(border=True):
@@ -285,12 +303,13 @@ else:
 
                         st.markdown(f"**{row['name']}**")
 
-                        if is_price_drop:
+                        if is_new_drop:
                             diff = seen_p - curr_p
-                            st.success(f"🔥 PRZECENA! **{curr_p:.2f} PLN** (było {seen_p:.2f} PLN, -{diff:.2f} PLN)")
-                            if st.button("✓ OK, widziałem", key=f"ack_{app_id}", use_container_width=True):
-                                update_last_seen_price(app_id, curr_p)
-                                st.rerun()
+                            st.warning(f"🔥 NOWA OBNIŻKA! (poprzednio {seen_p:.2f} PLN, -{diff:.2f} PLN)")
+
+                        if is_on_sale:
+                            promo_diff = reg_p - curr_p
+                            st.success(f"🏷️ PRZECENA -{disc}%! Taniej o **{promo_diff:.2f} PLN**")
 
                         if disc > 0:
                             st.markdown(f"Cena: **{curr_p:.2f} PLN** ~~{reg_p:.2f} PLN~~ **(-{disc}%)**")

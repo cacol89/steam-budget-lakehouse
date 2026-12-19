@@ -1,6 +1,6 @@
 CATALOG = "workspace"
 SCHEMA = "steam_lakehouse"
-APP_PRINCIPAL = "`app-ta10mb steam-budget-planner`"
+APP_PRINCIPAL = "`f81ad46c-61f3-4ab0-a2fc-645ddb1b6821`"
 
 ddl_statements = [
     # 0. Konfiguracja przestrzeni nazw w Unity Catalog
