@@ -214,7 +214,7 @@ else:
 
     watched_df = get_watched_games_with_alerts()
 
-        if watched_df is not None and not watched_df.empty:
+    if watched_df is not None and not watched_df.empty:
         # Jednorazowe wykrycie NOWYCH spadków cen na start sesji + zbiorczy zapis do Delta Lake
         if "price_drops_snapshot" not in st.session_state:
             drops_snapshot = {}
