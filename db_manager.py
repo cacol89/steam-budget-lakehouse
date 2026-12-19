@@ -8,14 +8,18 @@ from databricks.sdk.core import Config
 
 CATALOG_SCHEMA = "workspace.steam_lakehouse"
 
+
 def get_connection():
     """Tworzy połączenie z Databricks SQL Warehouse (Streamlit Cloud lub Databricks Apps)."""
-    if "DATABRICKS_TOKEN" in st.secrets:
-        return sql.connect(
-            server_hostname=st.secrets["DATABRICKS_HOST"],
-            http_path=st.secrets["DATABRICKS_HTTP_PATH"],
-            access_token=st.secrets["DATABRICKS_TOKEN"],
-        )
+    try:
+        if "DATABRICKS_TOKEN" in st.secrets:
+            return sql.connect(
+                server_hostname=st.secrets["DATABRICKS_HOST"],
+                http_path=st.secrets["DATABRICKS_HTTP_PATH"],
+                access_token=st.secrets["DATABRICKS_TOKEN"],
+            )
+    except Exception:
+        pass
 
     cfg = Config()
     warehouse_id = os.getenv("DATABRICKS_WAREHOUSE_ID")
@@ -24,6 +28,7 @@ def get_connection():
         http_path=f"/sql/1.0/warehouses/{warehouse_id}",
         credentials_provider=lambda: cfg.authenticate,
     )
+
 
 def search_steam_games(query: str) -> list:
     """Wyszukuje gry po nazwie używając publicznego endpointu storesearch."""
@@ -115,6 +120,35 @@ def ingest_game_to_lakehouse(app_id: int, force_refresh: bool = False) -> dict:
     }
 
 
+def get_gold_games_by_ids(app_ids: list) -> pd.DataFrame:
+    """Pobiera wybrane gry z widoku biznesowego warstwy GOLD."""
+    if not app_ids:
+        return pd.DataFrame()
+
+    clean_ids = [int(i) for i in app_ids]
+    placeholders = ", ".join(["?"] * len(clean_ids))
+    query = f"""
+        SELECT
+            app_id,
+            name,
+            current_price,
+            regular_price,
+            savings_pln,
+            discount_percent,
+            deal_status,
+            header_image,
+            from_utc_timestamp(updated_at, 'Europe/Warsaw') AS updated_at
+        FROM {CATALOG_SCHEMA}.gold_games_budget_view
+        WHERE app_id IN ({placeholders})
+    """
+    with get_connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(query, tuple(clean_ids))
+            rows = cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description]
+            return pd.DataFrame(rows, columns=columns)
+
+
 def get_game_price_history(app_id: int, days: int = 30) -> pd.DataFrame:
     """Pobiera historię cen gry z ostatnich N dni bezpośrednio z warstwy BRONZE."""
     query = f"""
@@ -151,20 +185,13 @@ def get_game_price_history(app_id: int, days: int = 30) -> pd.DataFrame:
 
 
 def add_to_watchlist(app_id: int) -> None:
-    """Dodaje grę do obserwowanych, zapisując jej aktualną cenę jako last_seen_price."""
+    """Dodaje grę do obserwowanych, zapisując jej aktualną cenę z warstwy GOLD jako last_seen_price."""
     query = f"""
         MERGE INTO {CATALOG_SCHEMA}.watched_games AS target
         USING (
-            SELECT
-                app_id,
-                CASE 
-                    WHEN get_json_object(raw_json, '$.is_free') = 'true' THEN 0.0
-                    ELSE COALESCE(CAST(get_json_object(raw_json, '$.price_overview.final') AS DOUBLE) / 100.0, 0.0)
-                END AS current_price
-            FROM {CATALOG_SCHEMA}.bronze_steam_appdetails
+            SELECT app_id, current_price
+            FROM {CATALOG_SCHEMA}.gold_games_budget_view
             WHERE app_id = ?
-            ORDER BY ingested_at DESC
-            LIMIT 1
         ) AS source
         ON target.app_id = source.app_id
         WHEN NOT MATCHED THEN
@@ -193,48 +220,22 @@ def remove_from_watchlist(app_id: int) -> None:
 
 
 def get_watched_games_with_alerts() -> pd.DataFrame:
-    """Pobiera obserwowane gry z pełnymi danymi cenowymi, statusem okazji i last_seen_price."""
+    """Pobiera obserwowane gry, łącząc tabelę operacyjną watched_games z widokiem warstwy GOLD."""
     query = f"""
-        WITH latest_bronze AS (
-            SELECT
-                app_id,
-                get_json_object(raw_json, '$.name') AS name,
-                get_json_object(raw_json, '$.header_image') AS header_image,
-                CASE 
-                    WHEN get_json_object(raw_json, '$.is_free') = 'true' THEN 0.0
-                    ELSE COALESCE(CAST(get_json_object(raw_json, '$.price_overview.final') AS DOUBLE) / 100.0, 0.0)
-                END AS current_price,
-                CASE 
-                    WHEN get_json_object(raw_json, '$.is_free') = 'true' THEN 0.0
-                    ELSE COALESCE(CAST(get_json_object(raw_json, '$.price_overview.initial') AS DOUBLE) / 100.0, 0.0)
-                END AS regular_price,
-                CASE
-                    WHEN get_json_object(raw_json, '$.is_free') = 'true' THEN 0
-                    ELSE COALESCE(CAST(get_json_object(raw_json, '$.price_overview.discount_percent') AS INT), 0)
-                END AS discount_percent,
-                (get_json_object(raw_json, '$.is_free') = 'true') AS is_free,
-                ingested_at,
-                ROW_NUMBER() OVER (PARTITION BY app_id ORDER BY ingested_at DESC) AS rn
-            FROM {CATALOG_SCHEMA}.bronze_steam_appdetails
-        )
         SELECT
             w.app_id,
-            b.name,
-            b.header_image,
-            b.current_price,
-            b.regular_price,
-            b.discount_percent,
-            ROUND(GREATEST(b.regular_price - b.current_price, 0.0), 2) AS savings_pln,
-            CASE
-                WHEN b.is_free THEN 'Darmowa (Free to Play)'
-                WHEN b.discount_percent >= 50 THEN 'Super okazja (-50% lub więcej)'
-                WHEN b.discount_percent > 0 THEN 'Promocja'
-                ELSE 'Cena regularna'
-            END AS deal_status,
+            g.name,
+            g.header_image,
+            g.current_price,
+            g.regular_price,
+            g.discount_percent,
+            g.savings_pln,
+            g.deal_status,
             w.last_seen_price,
-            from_utc_timestamp(b.ingested_at, 'Europe/Warsaw') AS updated_at
+            from_utc_timestamp(g.updated_at, 'Europe/Warsaw') AS updated_at
         FROM {CATALOG_SCHEMA}.watched_games w
-        JOIN latest_bronze b ON w.app_id = b.app_id AND b.rn = 1
+        JOIN {CATALOG_SCHEMA}.gold_games_budget_view g
+          ON w.app_id = g.app_id
         ORDER BY w.added_at DESC
     """
     with get_connection() as conn:

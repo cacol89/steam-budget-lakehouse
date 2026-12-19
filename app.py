@@ -281,7 +281,7 @@ else:
                 with col:
                     with st.container(border=True):
                         if row["header_image"]:
-                            st.image(row["header_image"], use_column_width=True)
+                            st.image(row["header_image"], use_container_width=True)
 
                         st.markdown(f"**{row['name']}**")
 
