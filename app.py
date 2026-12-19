@@ -19,7 +19,7 @@ components.html(
     <script>
     const doc = window.parent.document;
 
-    // 1. Subtelny styl dla przycisku 'Wyczyść'
+    // 1. Subtelny styl dla przycisku 'Wyczyść' oraz '✕'
     if (!doc.getElementById('steam-custom-style')) {
         const style = doc.createElement('style');
         style.id = 'steam-custom-style';
@@ -43,7 +43,8 @@ components.html(
 
     function tagClearButton() {
         doc.querySelectorAll('button').forEach((btn) => {
-            if (btn.innerText && btn.innerText.trim() === 'Wyczyść') {
+            const txt = btn.innerText ? btn.innerText.trim() : '';
+            if (txt === 'Wyczyść' || txt === '✕') {
                 btn.classList.add('steam-clear-btn');
             }
         });
@@ -106,6 +107,13 @@ if st.session_state.clear_search_flag:
     st.session_state.search_query_input = ""
     st.session_state.search_results = []
     st.session_state.clear_search_flag = False
+
+if "hide_budget_banner" not in st.session_state:
+    st.session_state.hide_budget_banner = False
+if "hide_sale_banner" not in st.session_state:
+    st.session_state.hide_sale_banner = False
+if "hide_drop_banner" not in st.session_state:
+    st.session_state.hide_drop_banner = False
 
 # --- PANEL BOCZNY: Budżet i wyszukiwarka ---
 with st.sidebar:
@@ -197,7 +205,6 @@ if st.session_state.chart_game is not None:
             )
             st.altair_chart(chart, use_container_width=True)
 
-
             with st.expander("Pokaż punkty zmian cen"):
                 display_df = history_df.copy()
                 display_df["timestamp"] = display_df["timestamp"].dt.strftime("%Y-%m-%d %H:%M")
@@ -233,7 +240,7 @@ else:
             if needs_sync:
                 sync_all_last_seen_prices()
 
-        # 1. METRYKI KPI I WERDYKT BUDŻETOWY (bez zmian)
+        # 1. METRYKI KPI I WERDYKT BUDŻETOWY
         total_cost = float(watched_df["current_price"].sum())
         total_savings = float(watched_df["savings_pln"].sum())
         remaining_budget = budget - total_cost
@@ -244,11 +251,25 @@ else:
         col3.metric("Bilans (Pozostało)", f"{remaining_budget:.2f} PLN", delta=f"{remaining_budget:.2f} PLN")
         col4.metric("Oszczędzasz na promocjach", f"{total_savings:.2f} PLN")
 
-        if remaining_budget >= 0:
-            st.success(f"✅ **Stać Cię na wszystkie obserwowane gry!** Zostanie Ci jeszcze **{remaining_budget:.2f} PLN**.")
-        else:
-            st.error(f"❌ **Przekroczono budżet o {abs(remaining_budget):.2f} PLN!**")
+        # Reset banera budżetowego, jeśli użytkownik zmienił budżet lub listę gier
+        budget_state = (budget, round(total_cost, 2))
+        if st.session_state.get("last_budget_state") != budget_state:
+            st.session_state.last_budget_state = budget_state
+            st.session_state.hide_budget_banner = False
 
+        if not st.session_state.hide_budget_banner:
+            b_col, x_col = st.columns([18, 1], vertical_alignment="center")
+            with b_col:
+                if remaining_budget >= 0:
+                    st.success(f"✅ **Stać Cię na wszystkie obserwowane gry!** Zostanie Ci jeszcze **{remaining_budget:.2f} PLN**.")
+                else:
+                    st.error(f"❌ **Przekroczono budżet o {abs(remaining_budget):.2f} PLN!**")
+            with x_col:
+                if st.button("✕", key="close_budget_banner", help="Ukryj powiadomienie", use_container_width=True):
+                    st.session_state.hide_budget_banner = True
+                    st.rerun()
+
+        if remaining_budget < 0:
             affordable = []
             running_sum = 0.0
             for _, row in watched_df.sort_values("current_price").iterrows():
@@ -263,18 +284,26 @@ else:
                     + f" *(łącznie {running_sum:.2f} PLN)*."
                 )
 
-        # Baner 1 (trwały – nie znika po F5): wszystkie gry aktualnie w promocji
+        # Baner 1 (trwały – wraca po odświeżeniu, można zamknąć na czas sesji)
         on_sale = watched_df[watched_df["current_price"].round(2) < watched_df["regular_price"].round(2)]
-        if not on_sale.empty:
+        if not on_sale.empty and not st.session_state.hide_sale_banner:
             sale_names = ", ".join(on_sale["name"].tolist())
-            st.success(f"🏷️ **Aktywne promocje na liście obserwowanych:** **{sale_names}**")
+            b_col, x_col = st.columns([18, 1], vertical_alignment="center")
+            b_col.success(f"🏷️ **Aktywne promocje na liście obserwowanych:** **{sale_names}**")
+            if x_col.button("✕", key="close_sale_banner", help="Ukryj powiadomienie", use_container_width=True):
+                st.session_state.hide_sale_banner = True
+                st.rerun()
 
         # Baner 2 (sesyjny – automatycznie zsynchronizowany przez last_seen_price): NOWE spadki od ostatniej wizyty
         drops_snapshot = st.session_state.price_drops_snapshot
         active_drops = watched_df[watched_df["app_id"].isin(drops_snapshot.keys())]
-        if not active_drops.empty:
+        if not active_drops.empty and not st.session_state.hide_drop_banner:
             drop_names = ", ".join(active_drops["name"].tolist())
-            st.warning(f"🔥 **Nowa obniżka od ostatniej wizyty!** Staniały: **{drop_names}**")
+            b_col, x_col = st.columns([18, 1], vertical_alignment="center")
+            b_col.warning(f"🔥 **Nowa obniżka od ostatniej wizyty!** Staniały: **{drop_names}**")
+            if x_col.button("✕", key="close_drop_banner", help="Ukryj powiadomienie", use_container_width=True):
+                st.session_state.hide_drop_banner = True
+                st.rerun()
 
         st.divider()
 
@@ -312,7 +341,7 @@ else:
                             st.success(f"🏷️ PRZECENA -{disc}%! Taniej o **{promo_diff:.2f} PLN**")
 
                         if disc > 0:
-                            st.markdown(f"Cena: **{curr_p:.2f} PLN** ~~{reg_p:.2f} PLN~~ **(-{disc}%)**")
+                            st.markdown(f"Cena: **{curr_p:.2f} PLN** ~~{reg_p:.2f} PLN~~")
                         else:
                             st.markdown(f"Cena: **{curr_p:.2f} PLN**")
 
