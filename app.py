@@ -19,43 +19,101 @@ components.html(
     <script>
     const doc = window.parent.document;
 
-    // 1. Subtelny styl dla przycisku 'Wyczyść' oraz '✕'
-    if (!doc.getElementById('steam-custom-style')) {
-        const style = doc.createElement('style');
+    // 1. Style dla przycisku 'Wyczyść' oraz '✕' osadzonego wewnątrz banerów
+    let style = doc.getElementById('steam-custom-style');
+    if (!style) {
+        style = doc.createElement('style');
         style.id = 'steam-custom-style';
-        style.textContent = `
-            .steam-clear-btn {
-                background-color: transparent !important;
-                border: 1px solid rgba(255, 255, 255, 0.15) !important;
-                color: rgba(250, 250, 250, 0.65) !important;
-                font-size: 13px !important;
-                min-height: 32px !important;
-                transition: all 0.15s ease !important;
-            }
-            .steam-clear-btn:hover {
-                border-color: rgba(255, 255, 255, 0.35) !important;
-                color: #fafafa !important;
-                background-color: rgba(255, 255, 255, 0.05) !important;
-            }
-        `;
         doc.head.appendChild(style);
     }
+    style.textContent = `
+        .steam-clear-btn {
+            background-color: transparent !important;
+            border: 1px solid rgba(255, 255, 255, 0.15) !important;
+            color: rgba(250, 250, 250, 0.65) !important;
+            font-size: 13px !important;
+            min-height: 32px !important;
+            transition: all 0.15s ease !important;
+        }
+        .steam-clear-btn:hover {
+            border-color: rgba(255, 255, 255, 0.35) !important;
+            color: #fafafa !important;
+            background-color: rgba(255, 255, 255, 0.05) !important;
+        }
 
-    function tagClearButton() {
+        /* Wiersz banera z przyciskiem ✕ nałożonym wewnątrz po prawej stronie */
+        .steam-banner-row {
+            position: relative !important;
+        }
+        .steam-banner-row > [data-testid="stColumn"]:first-child,
+        .steam-banner-row > [data-testid="column"]:first-child {
+            width: 100% !important;
+            flex: 1 1 100% !important;
+            min-width: 100% !important;
+        }
+        .steam-banner-row [data-testid="stAlert"] {
+            margin-bottom: 0 !important;
+        }
+        .steam-banner-row [data-testid="stAlert"] > div,
+        .steam-banner-row [data-testid="stAlertContainer"] {
+            padding-right: 44px !important;
+        }
+        .steam-banner-close-col {
+            position: absolute !important;
+            right: 10px !important;
+            top: 50% !important;
+            transform: translateY(-50%) !important;
+            width: auto !important;
+            min-width: unset !important;
+            flex: 0 0 auto !important;
+            z-index: 10 !important;
+        }
+        .steam-banner-close-btn {
+            background-color: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            color: rgba(255, 255, 255, 0.65) !important;
+            font-size: 14px !important;
+            min-height: 28px !important;
+            height: 28px !important;
+            width: 28px !important;
+            min-width: 28px !important;
+            padding: 0 !important;
+            line-height: 1 !important;
+            border-radius: 6px !important;
+            transition: all 0.15s ease !important;
+        }
+        .steam-banner-close-btn:hover {
+            background-color: rgba(255, 255, 255, 0.14) !important;
+            color: #ffffff !important;
+            border: none !important;
+        }
+    `;
+
+    function tagButtons() {
         doc.querySelectorAll('button').forEach((btn) => {
             const txt = btn.innerText ? btn.innerText.trim() : '';
-            if (txt === 'Wyczyść' || txt === '✕') {
+            if (txt === 'Wyczyść') {
                 btn.classList.add('steam-clear-btn');
+            } else if (txt === '✕') {
+                btn.classList.add('steam-banner-close-btn');
+                const col = btn.closest('[data-testid="stColumn"], [data-testid="column"]');
+                const row = btn.closest('[data-testid="stHorizontalBlock"]');
+                if (col && row) {
+                    row.classList.add('steam-banner-row');
+                    col.classList.add('steam-banner-close-col');
+                }
             }
         });
     }
 
-    tagClearButton();
+    tagButtons();
 
-    if (!window.parent._steamBtnObserver) {
-        window.parent._steamBtnObserver = new MutationObserver(tagClearButton);
-        window.parent._steamBtnObserver.observe(doc.body, { childList: true, subtree: true });
+    if (window.parent._steamBtnObserver) {
+        window.parent._steamBtnObserver.disconnect();
     }
+    window.parent._steamBtnObserver = new MutationObserver(tagButtons);
+    window.parent._steamBtnObserver.observe(doc.body, { childList: true, subtree: true });
 
     // 2. Tooltip po prawej stronie kursora dla listy wyników wyszukiwania
     if (!window.parent._steamTooltipInit) {
@@ -96,6 +154,7 @@ components.html(
     """,
     height=0,
 )
+
 
 # Inicjalizacja stanu sesji
 if "chart_game" not in st.session_state:
