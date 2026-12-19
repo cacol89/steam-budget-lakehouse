@@ -49,7 +49,6 @@ if new_records:
     print(f"Zapisano {len(new_records)} nowych rekordów do {CATALOG_SCHEMA}.bronze_steam_appdetails.")
 
     # 4. Transformacja Bronze -> Silver (MERGE INTO)
-        # 4. Transformacja Bronze -> Silver (MERGE INTO w PySpark)
     raw = F.col("raw_json")
     is_free_expr = F.coalesce(F.get_json_object(raw, "$.is_free") == "true", F.lit(False))
 
