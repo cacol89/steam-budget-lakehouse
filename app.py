@@ -164,7 +164,7 @@ with st.sidebar:
 
 # --- WIDOK WYKRESU CEN (ostatnie 30 dni z warstwy BRONZE) ---
 if st.session_state.chart_game is not None:
-    if st.button("← Back"):
+    if st.button("← Powrót"):
         st.session_state.chart_game = None
         st.rerun()
 
